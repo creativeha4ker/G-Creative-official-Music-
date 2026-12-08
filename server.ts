@@ -99,7 +99,7 @@ async function resolveAuthUser(req: Request): Promise<AuthUser | null> {
       const { data, error } = await supabase.auth.getUser(token);
       if (!error && data.user?.email) {
         const email = data.user.email.trim().toLowerCase();
-        const adminCheck = await checkAdminUserInSupabase(email);
+        const adminCheck = await checkAdminUserInSupabase(email, data.user.id);
         return {
           email,
           name:
