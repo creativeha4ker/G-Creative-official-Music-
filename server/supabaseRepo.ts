@@ -14,21 +14,41 @@ interface SupabaseSongRow {
   duration_seconds: number;
   bpm?: number | null;
   musical_key?: string | null;
-  audio_url: string;
-  audio_format: string;
-  artwork_url: string;
-  is_free: boolean;
-  price_ngn: number;
+  audio_url?: string | null;
+  audio_path?: string | null;
+  audio_format?: string | null;
+  artwork_url?: string | null;
+  cover_path?: string | null;
+  is_free?: boolean | null;
+  price_ngn?: number | null;
   published: boolean;
-  play_count: number;
-  download_count: number;
-  owner_email: string;
-  created_at: string;
+  play_count?: number | null;
+  download_count?: number | null;
+  owner_email?: string | null;
+  producer?: string | null;
+  studio?: string | null;
+  release_date?: string | null;
+  duration_seconds?: number | null;
+  created_at?: string | null;
+}
+
+function legacyStorageUrl(value: string | null | undefined, bucket: string): string {
+  if (!value) return '';
+  if (/^https?:\\/\\//i.test(value) || value.startsWith('local-audio:') || value.startsWith('storage://')) {
+    return value;
+  }
+  return `storage://${bucket}/${value.replace(/^\\/+/, '')}`;
 }
 
 function mapSupabaseRowToSong(row: SupabaseSongRow): Song {
   const genre: Genre = isValidGenre(row.genre) ? row.genre : 'Afrobeats';
   const audioFormat: AudioFormat = row.audio_format === 'mp3' ? 'mp3' : 'wav';
+  const audioUrl = row.audio_url || legacyStorageUrl(row.audio_path, 'music');
+  const artworkValue = row.artwork_url || row.cover_path || '';
+  const artworkUrl =
+    artworkValue && !/^https?:\\/\\//i.test(artworkValue) && !artworkValue.startsWith('/')
+      ? getSupabaseAdmin()?.storage.from('music').getPublicUrl(artworkValue).data.publicUrl || artworkValue
+      : artworkValue;
   return {
     id: row.id,
     title: row.title,
@@ -41,9 +61,9 @@ function mapSupabaseRowToSong(row: SupabaseSongRow): Song {
     durationSeconds: Number(row.duration_seconds) || 180,
     bpm: Number(row.bpm) || 108,
     musicalKey: row.musical_key || 'G Major',
-    audioUrl: row.audio_url,
+    audioUrl,
     audioFormat,
-    artworkUrl: row.artwork_url,
+    artworkUrl,
     isFree: Boolean(row.is_free),
     priceNgn: Number(row.price_ngn) || 0,
     published: Boolean(row.published),
@@ -158,8 +178,10 @@ export async function insertSongIntoSupabase(song: Omit<Song, 'id' | 'createdAt'
       bpm: song.bpm,
       musical_key: song.musicalKey,
       audio_url: song.audioUrl,
+      audio_path: song.audioUrl,
       audio_format: song.audioFormat,
       artwork_url: song.artworkUrl,
+      cover_path: song.artworkUrl,
       is_free: song.isFree,
       price_ngn: song.priceNgn,
       published: song.published,
