@@ -26,6 +26,13 @@ import {
   fetchSongsFromSupabase,
   insertSongIntoSupabase,
   updateSongInSupabase,
+  fetchPlaylistsFromSupabase,
+  createPlaylistInSupabase,
+  updatePlaylistInSupabase,
+  upsertPurchaseInSupabase,
+  fetchPurchaseByReferenceFromSupabase,
+  fetchPurchasesFromSupabase,
+  hasVerifiedPurchaseInSupabase,
 } from './server/supabaseRepo.ts';
 import type { AudioFormat, AuthUser, PurchaseRecord, Song } from './src/types/music.ts';
 
@@ -90,7 +97,9 @@ async function resolveAuthUser(req: Request): Promise<AuthUser | null> {
 
   // 1. Try local HMAC token first
   const localUser = verifyLocalToken(token);
-  if (localUser) return localUser;
+  // When Supabase is configured, accept only a verified Supabase Auth JWT.
+  // Local preview tokens remain available only for standalone/local deployments.
+  if (localUser && !isSupabaseServerConfigured()) return localUser;
 
   // 2. Try Supabase JWT verification + public.admin_users table check when configured
   const supabase = getSupabaseAdmin();
@@ -99,7 +108,7 @@ async function resolveAuthUser(req: Request): Promise<AuthUser | null> {
       const { data, error } = await supabase.auth.getUser(token);
       if (!error && data.user?.email) {
         const email = data.user.email.trim().toLowerCase();
-        const adminCheck = await checkAdminUserInSupabase(email);
+        const adminCheck = await checkAdminUserInSupabase(email, data.user.id);
         return {
           email,
           name:
@@ -510,6 +519,22 @@ async function startServer() {
       return;
     }
 
+    if (song.audioUrl.startsWith('storage://')) {
+      const storageTarget = /^storage:\/\/([^/]+)\/(.+)$/.exec(song.audioUrl);
+      const supabase = getSupabaseAdmin();
+      if (!storageTarget || !supabase) {
+        res.status(502).json({ error: 'Supabase audio storage is unavailable.' });
+        return;
+      }
+      const { data, error } = await supabase.storage.from(storageTarget[1]).createSignedUrl(storageTarget[2], 60 * 60);
+      if (error || !data?.signedUrl) {
+        res.status(502).json({ error: error?.message || 'Unable to create an audio link.' });
+        return;
+      }
+      res.redirect(data.signedUrl);
+      return;
+    }
+
     if (song.audioUrl.startsWith('https://')) {
       res.redirect(song.audioUrl);
       return;
@@ -591,18 +616,22 @@ async function startServer() {
     if (!song.isFree && !isOwner) {
       const ref = typeof req.query.reference === 'string' ? req.query.reference.trim() : '';
       const userEmail = req.authUser?.email?.toLowerCase();
-      const verifiedPurchase = store.purchases.find(
-        (p) =>
-          p.songId === song.id &&
-          p.status === 'verified' &&
-          ((ref && p.reference === ref) || (userEmail && p.buyerEmail.toLowerCase() === userEmail))
-      );
-
+      let verifiedPurchase = false;
+      try {
+        if (isSupabaseServerConfigured()) {
+          verifiedPurchase = await hasVerifiedPurchaseInSupabase(song.id, userEmail, ref || undefined);
+        } else {
+          verifiedPurchase = store.purchases.some((p) =>
+            p.songId === song.id && p.status === 'verified' &&
+            ((ref && p.reference === ref) || (userEmail && p.buyerEmail.toLowerCase() === userEmail))
+          );
+        }
+      } catch (err) {
+        res.status(502).json({ error: err instanceof Error ? err.message : 'Unable to check purchase.' });
+        return;
+      }
       if (!verifiedPurchase) {
-        res.status(402).json({
-          error:
-            'This is a paid G-Creative release. Complete Nigerian Naira (NGN) checkout via Paystack to unlock download.',
-        });
+        res.status(402).json({ error: 'This is a paid G-Creative release. Complete and verify Paystack checkout to unlock download.' });
         return;
       }
     }
@@ -635,6 +664,22 @@ async function startServer() {
       return;
     }
 
+    if (song.audioUrl.startsWith('storage://')) {
+      const storageTarget = /^storage:\/\/([^/]+)\/(.+)$/.exec(song.audioUrl);
+      const supabase = getSupabaseAdmin();
+      if (!storageTarget || !supabase) {
+        res.status(502).json({ error: 'Supabase audio storage is unavailable.' });
+        return;
+      }
+      const { data, error } = await supabase.storage.from(storageTarget[1]).createSignedUrl(storageTarget[2], 60 * 60);
+      if (error || !data?.signedUrl) {
+        res.status(502).json({ error: error?.message || 'Unable to create an audio link.' });
+        return;
+      }
+      res.redirect(data.signedUrl);
+      return;
+    }
+
     if (song.audioUrl.startsWith('https://')) {
       res.redirect(song.audioUrl);
       return;
@@ -652,9 +697,9 @@ async function startServer() {
   app.get('/api/admin/analytics', requireAuthorizedOwner, async (_req, res) => {
     const store = loadStore();
     const allSongs = await getCatalogSongs(true);
-    const verifiedPurchases = store.purchases.filter((p) => p.status === 'verified');
+    const purchases = isSupabaseServerConfigured() ? await fetchPurchasesFromSupabase(1000) : store.purchases;
+    const verifiedPurchases = purchases.filter((p) => p.status === 'verified');
     const totalRevenueNgn = verifiedPurchases.reduce((sum, p) => sum + p.amountNgn, 0);
-
     res.json({
       totalSongs: allSongs.length,
       publishedSongs: allSongs.filter((s) => s.published).length,
@@ -663,7 +708,7 @@ async function startServer() {
       totalDownloads: allSongs.reduce((sum, s) => sum + s.downloadCount, 0),
       verifiedPurchasesCount: verifiedPurchases.length,
       totalRevenueNgn,
-      recentPurchases: store.purchases.slice(-20).reverse(),
+      recentPurchases: purchases.slice(-20).reverse(),
     });
   });
 
@@ -756,12 +801,8 @@ async function startServer() {
           res.status(502).json({ error: `Supabase audio upload failed: ${audioErr.message}` });
           return;
         }
-        const { data: signed } = await supabase.storage
-          .from('music-audio')
-          .createSignedUrl(audioStoredName, 60 * 60 * 24 * 365);
-        if (signed?.signedUrl) {
-          audioUrl = signed.signedUrl;
-        }
+        // Store a stable object reference; the stream/download routes mint short-lived signed URLs.
+        audioUrl = `storage://music-audio/${audioStoredName}`;
 
         if (artworkFile && artworkStoredName) {
           const { error: artErr } = await supabase.storage
@@ -982,13 +1023,26 @@ async function startServer() {
   });
 
   // --- PLAYLIST ROUTES ---
-  app.get('/api/playlists', attachOptionalAuth, (req: AuthenticatedRequest, res) => {
-    const store = loadStore();
-    const email = req.authUser?.email?.toLowerCase();
-    const playlists = store.playlists.filter(
-      (pl) => pl.ownerEmail === 'public@gcreativemusic.com' || (email && pl.ownerEmail.toLowerCase() === email)
-    );
-    res.json({ playlists });
+  app.get('/api/playlists', attachOptionalAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const email = req.authUser?.email?.toLowerCase();
+      if (isSupabaseServerConfigured()) {
+        const remote = await fetchPlaylistsFromSupabase(email);
+        const legacy = loadStore().playlists.filter((pl) =>
+          pl.ownerEmail === 'public@gcreativemusic.com' || (email && pl.ownerEmail.toLowerCase() === email)
+        );
+        const remoteIds = new Set(remote?.map((pl) => pl.id) || []);
+        res.json({ playlists: [...(remote || []), ...legacy.filter((pl) => !remoteIds.has(pl.id))] });
+        return;
+      }
+      const store = loadStore();
+      const playlists = store.playlists.filter(
+        (pl) => pl.ownerEmail === 'public@gcreativemusic.com' || (email && pl.ownerEmail.toLowerCase() === email)
+      );
+      res.json({ playlists });
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : 'Unable to load playlists.' });
+    }
   });
 
   app.post('/api/playlists', attachOptionalAuth, async (req: AuthenticatedRequest, res) => {
@@ -997,83 +1051,115 @@ async function startServer() {
       res.status(400).json({ error: 'Playlist name is required.' });
       return;
     }
-
     const publishedSongs = await getCatalogSongs(false);
     const validSongIds = Array.isArray(songIds)
-      ? songIds.filter((id): id is string => typeof id === 'string' && publishedSongs.some((s) => s.id === id))
+      ? [...new Set(songIds.filter((id): id is string => typeof id === 'string' && publishedSongs.some((s) => s.id === id)))]
       : [];
-
-    const store = loadStore();
-    const playlist = {
-      id: `pl-${crypto.randomUUID().slice(0, 8)}`,
-      name: name.trim().slice(0, 80),
-      description: typeof description === 'string' ? description.trim().slice(0, 240) : '',
-      songIds: validSongIds,
-      createdAt: new Date().toISOString(),
-      ownerEmail: req.authUser?.email || 'public@gcreativemusic.com',
-    };
-
-    store.playlists.unshift(playlist);
-    saveStore(store);
-    res.status(201).json({ playlist });
+    const ownerEmail = req.authUser?.email?.toLowerCase() || 'public@gcreativemusic.com';
+    const cleanName = name.trim().slice(0, 80);
+    const cleanDescription = typeof description === 'string' ? description.trim().slice(0, 240) : '';
+    try {
+      if (isSupabaseServerConfigured()) {
+        const playlist = await createPlaylistInSupabase({
+          name: cleanName,
+          description: cleanDescription,
+          songIds: validSongIds,
+          ownerEmail,
+          isPublic: !req.authUser,
+        });
+        res.status(201).json({ playlist });
+        return;
+      }
+      const store = loadStore();
+      const playlist = {
+        id: `pl-${crypto.randomUUID().slice(0, 8)}`,
+        name: cleanName,
+        description: cleanDescription,
+        songIds: validSongIds,
+        createdAt: new Date().toISOString(),
+        ownerEmail,
+      };
+      store.playlists.unshift(playlist);
+      saveStore(store);
+      res.status(201).json({ playlist });
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : 'Unable to save playlist.' });
+    }
   });
 
   app.patch('/api/playlists/:id', attachOptionalAuth, async (req: AuthenticatedRequest, res) => {
-    const store = loadStore();
-    const playlist = store.playlists.find((p) => p.id === req.params.id);
-    if (!playlist) {
-      res.status(404).json({ error: 'Playlist not found.' });
-      return;
-    }
-
-    const callerEmail = req.authUser?.email?.toLowerCase();
-    const isOwner = req.authUser?.role === 'owner';
-    if (
-      playlist.ownerEmail !== 'public@gcreativemusic.com' &&
-      playlist.ownerEmail.toLowerCase() !== callerEmail &&
-      !isOwner
-    ) {
-      res.status(403).json({ error: 'You cannot modify this playlist.' });
-      return;
-    }
-
     const { addSongId, removeSongId, name } = req.body ?? {};
-    if (typeof name === 'string' && name.trim()) {
-      playlist.name = name.trim().slice(0, 80);
+    const callerEmail = req.authUser?.email?.toLowerCase();
+    if (!callerEmail) {
+      res.status(401).json({ error: 'Sign in before modifying a playlist.' });
+      return;
     }
-    if (typeof addSongId === 'string') {
-      const targetSong = await getSongById(addSongId);
-      if (targetSong?.published && !playlist.songIds.includes(addSongId)) {
-        playlist.songIds.push(addSongId);
+    const cleanName = typeof name === 'string' && name.trim() ? name.trim().slice(0, 80) : undefined;
+    try {
+      if (isSupabaseServerConfigured()) {
+        if (typeof addSongId === 'string') {
+          const targetSong = await getSongById(addSongId);
+          if (!targetSong?.published) {
+            res.status(400).json({ error: 'Only published songs can be added.' });
+            return;
+          }
+        }
+        const playlist = await updatePlaylistInSupabase(req.params.id, callerEmail, {
+          ...(cleanName ? { name: cleanName } : {}),
+          ...(typeof addSongId === 'string' ? { addSongId } : {}),
+          ...(typeof removeSongId === 'string' ? { removeSongId } : {}),
+        });
+        if (!playlist) {
+          res.status(404).json({ error: 'Playlist not found or you do not own it.' });
+          return;
+        }
+        res.json({ playlist });
+        return;
       }
+      const store = loadStore();
+      const playlist = store.playlists.find((p) => p.id === req.params.id);
+      if (!playlist) {
+        res.status(404).json({ error: 'Playlist not found.' });
+        return;
+      }
+      const isOwner = req.authUser?.role === 'owner';
+      if (playlist.ownerEmail !== 'public@gcreativemusic.com' && playlist.ownerEmail.toLowerCase() !== callerEmail && !isOwner) {
+        res.status(403).json({ error: 'You cannot modify this playlist.' });
+        return;
+      }
+      if (playlist.ownerEmail === 'public@gcreativemusic.com') {
+        res.status(403).json({ error: 'Public curated playlists are read-only.' });
+        return;
+      }
+      if (cleanName) playlist.name = cleanName;
+      if (typeof addSongId === 'string') {
+        const targetSong = await getSongById(addSongId);
+        if (targetSong?.published && !playlist.songIds.includes(addSongId)) playlist.songIds.push(addSongId);
+      }
+      if (typeof removeSongId === 'string') playlist.songIds = playlist.songIds.filter((id) => id !== removeSongId);
+      saveStore(store);
+      res.json({ playlist });
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : 'Unable to update playlist.' });
     }
-    if (typeof removeSongId === 'string') {
-      playlist.songIds = playlist.songIds.filter((id) => id !== removeSongId);
-    }
-
-    saveStore(store);
-    res.json({ playlist });
   });
 
-  // --- PAYSTACK NIGERIAN NAIRA (NGN) PAYMENTS (STRICT SERVER VERIFICATION, NO FAKE SUCCESS) ---
+  // --- PAYSTACK NGN PAYMENTS: persist pending and verified records in Supabase ---
   app.post('/api/payments/initialize', attachOptionalAuth, async (req: AuthenticatedRequest, res) => {
     const secretKey = process.env.PAYSTACK_SECRET_KEY?.trim();
     if (!secretKey) {
       res.status(503).json({
-        error:
-          'Paystack is not configured yet. Add PAYSTACK_SECRET_KEY and VITE_PAYSTACK_PUBLIC_KEY in Secrets to enable real Nigerian Naira (₦) payments.',
+        error: 'Paystack is not configured. Add PAYSTACK_SECRET_KEY and VITE_PAYSTACK_PUBLIC_KEY.',
         code: 'PAYSTACK_NOT_CONFIGURED',
       });
       return;
     }
-
     const { songId, email } = req.body ?? {};
     const buyerEmail = validateEmail(email) ? email.trim().toLowerCase() : req.authUser?.email?.toLowerCase();
     if (!buyerEmail) {
-      res.status(400).json({ error: 'A valid buyer email address is required for Paystack receipt.' });
+      res.status(400).json({ error: 'A valid buyer email address is required.' });
       return;
     }
-
     const song = await getSongById(songId);
     if (!song || !song.published) {
       res.status(404).json({ error: 'Track not found.' });
@@ -1083,43 +1169,30 @@ async function startServer() {
       res.status(400).json({ error: 'This track is free to download.' });
       return;
     }
-
     const reference = `GCREATIVE_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
     const baseUrl = process.env.APP_URL?.trim() || `${req.protocol}://${req.get('host')}`;
-
     try {
       const response = await fetch('https://api.paystack.co/transaction/initialize', {
         method: 'POST',
-        headers: {
-          Authorization: `Bearer ${secretKey}`,
-          'Content-Type': 'application/json',
-        },
+        headers: { Authorization: `Bearer ${secretKey}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({
           email: buyerEmail,
           amount: Math.round(song.priceNgn * 100),
           currency: 'NGN',
           reference,
           callback_url: `${baseUrl}/?paystack_ref=${encodeURIComponent(reference)}&song_id=${encodeURIComponent(song.id)}`,
-          metadata: {
-            song_id: song.id,
-            song_title: song.title,
-            studio: 'G-Best Sound',
-          },
+          metadata: { song_id: song.id, song_title: song.title, studio: 'G-Best Sound' },
         }),
       });
-
       const data = (await response.json()) as {
         status: boolean;
         message: string;
         data?: { authorization_url: string; access_code: string; reference: string };
       };
-
       if (!response.ok || !data.status || !data.data) {
         res.status(502).json({ error: data.message || 'Failed to initialize Paystack transaction.' });
         return;
       }
-
-      const store = loadStore();
       const pendingRecord: PurchaseRecord = {
         id: `pur-${crypto.randomUUID().slice(0, 8)}`,
         songId: song.id,
@@ -1131,54 +1204,51 @@ async function startServer() {
         status: 'pending',
         createdAt: new Date().toISOString(),
       };
-
-      store.purchases.push(pendingRecord);
-      saveStore(store);
-
+      if (isSupabaseServerConfigured()) {
+        await upsertPurchaseInSupabase(pendingRecord);
+      } else {
+        const store = loadStore();
+        store.purchases.push(pendingRecord);
+        saveStore(store);
+      }
       res.json({
         authorizationUrl: data.data.authorization_url,
         accessCode: data.data.access_code,
         reference: data.data.reference,
         amountNgn: song.priceNgn,
       });
-    } catch {
-      res.status(502).json({ error: 'Unable to reach Paystack API right now. Please try again.' });
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : 'Unable to initialize or save Paystack transaction.' });
     }
   });
 
   app.post('/api/payments/verify', async (req, res) => {
     const secretKey = process.env.PAYSTACK_SECRET_KEY?.trim();
     if (!secretKey) {
-      res.status(503).json({
-        error: 'Paystack verification unavailable until PAYSTACK_SECRET_KEY is configured.',
-        code: 'PAYSTACK_NOT_CONFIGURED',
-      });
+      res.status(503).json({ error: 'Paystack verification unavailable until PAYSTACK_SECRET_KEY is configured.', code: 'PAYSTACK_NOT_CONFIGURED' });
       return;
     }
-
     const { reference, songId } = req.body ?? {};
     if (typeof reference !== 'string' || !/^[a-zA-Z0-9_-]{6,100}$/.test(reference)) {
       res.status(400).json({ error: 'Invalid Paystack transaction reference.' });
       return;
     }
-
     const song = await getSongById(songId);
     if (!song) {
       res.status(404).json({ error: 'Song not found.' });
       return;
     }
-
-    const store = loadStore();
     try {
-      const response = await fetch(
-        `https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`,
-        {
-          headers: {
-            Authorization: `Bearer ${secretKey}`,
-          },
-        }
-      );
-
+      const existing = isSupabaseServerConfigured()
+        ? await fetchPurchaseByReferenceFromSupabase(reference)
+        : loadStore().purchases.find((p) => p.reference === reference) || null;
+      if (existing && existing.songId !== song.id) {
+        res.status(409).json({ error: 'This payment reference belongs to a different song.' });
+        return;
+      }
+      const response = await fetch(`https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`, {
+        headers: { Authorization: `Bearer ${secretKey}` },
+      });
       const payload = (await response.json()) as {
         status: boolean;
         message: string;
@@ -1188,53 +1258,60 @@ async function startServer() {
           currency: string;
           reference: string;
           customer?: { email?: string };
+          metadata?: { song_id?: string };
         };
       };
-
       if (!response.ok || !payload.status || !payload.data) {
         res.status(400).json({ error: payload.message || 'Paystack verification failed.' });
         return;
       }
-
       const tx = payload.data;
       const expectedKobo = Math.round(song.priceNgn * 100);
-      if (tx.status !== 'success' || tx.currency !== 'NGN' || tx.amount < expectedKobo) {
-        const existingFailed = store.purchases.find((p) => p.reference === reference);
-        if (existingFailed) {
-          existingFailed.status = 'failed';
-          saveStore(store);
+      if (
+        tx.status !== 'success' ||
+        tx.currency !== 'NGN' ||
+        tx.amount !== expectedKobo ||
+        tx.reference !== reference ||
+        tx.metadata?.song_id !== song.id ||
+        (existing && tx.customer?.email && tx.customer.email.toLowerCase() !== existing.buyerEmail.toLowerCase())
+      ) {
+        if (existing) {
+          const failed = { ...existing, status: 'failed' as const };
+          if (isSupabaseServerConfigured()) await upsertPurchaseInSupabase(failed);
+          else {
+            const store = loadStore();
+            const index = store.purchases.findIndex((p) => p.reference === reference);
+            if (index >= 0) store.purchases[index] = failed;
+            saveStore(store);
+          }
         }
-        res.status(402).json({
-          error: `Transaction status is "${tx.status}". Payment was not completed for the required ₦${song.priceNgn.toLocaleString()} NGN.`,
-        });
+        res.status(402).json({ error: `Payment could not be verified for the required ₦${song.priceNgn.toLocaleString()} NGN.` });
         return;
       }
-
-      let record = store.purchases.find((p) => p.reference === reference);
       const verifiedAt = new Date().toISOString();
-      if (!record) {
-        record = {
-          id: `pur-${crypto.randomUUID().slice(0, 8)}`,
-          songId: song.id,
-          songTitle: song.title,
-          buyerEmail: tx.customer?.email || 'verified-buyer@paystack',
-          reference,
-          amountNgn: Math.round(tx.amount / 100),
-          currency: 'NGN',
-          status: 'verified',
-          createdAt: verifiedAt,
-          verifiedAt,
-        };
-        store.purchases.push(record);
-      } else {
-        record.status = 'verified';
-        record.verifiedAt = verifiedAt;
+      const purchase: PurchaseRecord = {
+        id: existing?.id || `pur-${crypto.randomUUID().slice(0, 8)}`,
+        songId: song.id,
+        songTitle: song.title,
+        buyerEmail: existing?.buyerEmail || tx.customer?.email?.toLowerCase() || 'verified-buyer@paystack',
+        reference,
+        amountNgn: Math.round(tx.amount / 100),
+        currency: 'NGN',
+        status: 'verified',
+        createdAt: existing?.createdAt || verifiedAt,
+        verifiedAt,
+      };
+      if (isSupabaseServerConfigured()) await upsertPurchaseInSupabase(purchase);
+      else {
+        const store = loadStore();
+        const index = store.purchases.findIndex((p) => p.reference === reference);
+        if (index >= 0) store.purchases[index] = purchase;
+        else store.purchases.push(purchase);
+        saveStore(store);
       }
-      saveStore(store);
-
-      res.json({ verified: true, purchase: record });
-    } catch {
-      res.status(502).json({ error: 'Unable to verify transaction with Paystack.' });
+      res.json({ verified: true, purchase });
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : 'Unable to verify transaction with Paystack.' });
     }
   });
 
