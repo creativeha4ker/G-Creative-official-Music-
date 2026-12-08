@@ -511,7 +511,7 @@ async function startServer() {
     }
 
     if (song.audioUrl.startsWith('storage://')) {
-      const storageTarget = /^storage:\\/\\/([^/]+)\\/(.+)$/.exec(song.audioUrl);
+      const storageTarget = /^storage:\/\/([^/]+)\/(.+)$/.exec(song.audioUrl);
       const supabase = getSupabaseAdmin();
       if (!storageTarget || !supabase) {
         res.status(502).json({ error: 'Supabase audio storage is unavailable.' });
@@ -519,23 +519,7 @@ async function startServer() {
       }
       const { data, error } = await supabase.storage.from(storageTarget[1]).createSignedUrl(storageTarget[2], 60 * 60);
       if (error || !data?.signedUrl) {
-        res.status(502).json({ error: error?.message || 'Unable to create an audio download link.' });
-        return;
-      }
-      res.redirect(data.signedUrl);
-      return;
-    }
-
-    if (song.audioUrl.startsWith('storage://')) {
-      const storageTarget = /^storage:\\/\\/([^/]+)\\/(.+)$/.exec(song.audioUrl);
-      const supabase = getSupabaseAdmin();
-      if (!storageTarget || !supabase) {
-        res.status(502).json({ error: 'Supabase audio storage is unavailable.' });
-        return;
-      }
-      const { data, error } = await supabase.storage.from(storageTarget[1]).createSignedUrl(storageTarget[2], 60 * 60);
-      if (error || !data?.signedUrl) {
-        res.status(502).json({ error: error?.message || 'Unable to create an audio stream link.' });
+        res.status(502).json({ error: error?.message || 'Unable to create an audio link.' });
         return;
       }
       res.redirect(data.signedUrl);
@@ -664,6 +648,22 @@ async function startServer() {
         return;
       }
       res.download(target, fileName);
+      return;
+    }
+
+    if (song.audioUrl.startsWith('storage://')) {
+      const storageTarget = /^storage:\/\/([^/]+)\/(.+)$/.exec(song.audioUrl);
+      const supabase = getSupabaseAdmin();
+      if (!storageTarget || !supabase) {
+        res.status(502).json({ error: 'Supabase audio storage is unavailable.' });
+        return;
+      }
+      const { data, error } = await supabase.storage.from(storageTarget[1]).createSignedUrl(storageTarget[2], 60 * 60);
+      if (error || !data?.signedUrl) {
+        res.status(502).json({ error: error?.message || 'Unable to create an audio link.' });
+        return;
+      }
+      res.redirect(data.signedUrl);
       return;
     }
 
