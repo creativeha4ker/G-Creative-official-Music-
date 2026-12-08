@@ -1028,9 +1028,11 @@ async function startServer() {
       const email = req.authUser?.email?.toLowerCase();
       if (isSupabaseServerConfigured()) {
         const remote = await fetchPlaylistsFromSupabase(email);
-        const legacyPublic = loadStore().playlists.filter((pl) => pl.ownerEmail === 'public@gcreativemusic.com');
+        const legacy = loadStore().playlists.filter((pl) =>
+          pl.ownerEmail === 'public@gcreativemusic.com' || (email && pl.ownerEmail.toLowerCase() === email)
+        );
         const remoteIds = new Set(remote?.map((pl) => pl.id) || []);
-        res.json({ playlists: [...(remote || []), ...legacyPublic.filter((pl) => !remoteIds.has(pl.id))] });
+        res.json({ playlists: [...(remote || []), ...legacy.filter((pl) => !remoteIds.has(pl.id))] });
         return;
       }
       const store = loadStore();
@@ -1270,7 +1272,7 @@ async function startServer() {
         tx.currency !== 'NGN' ||
         tx.amount !== expectedKobo ||
         tx.reference !== reference ||
-        (tx.metadata?.song_id && tx.metadata.song_id !== song.id) ||
+        tx.metadata?.song_id !== song.id ||
         (existing && tx.customer?.email && tx.customer.email.toLowerCase() !== existing.buyerEmail.toLowerCase())
       ) {
         if (existing) {
