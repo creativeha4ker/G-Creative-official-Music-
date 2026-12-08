@@ -1,0 +1,6 @@
+{
+  "name": "G-Creative Official Music",
+  "description": "Modern African music streaming and digital download platform by G-Creative and G-Best Sound studio.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
