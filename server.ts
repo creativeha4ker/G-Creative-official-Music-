@@ -90,7 +90,9 @@ async function resolveAuthUser(req: Request): Promise<AuthUser | null> {
 
   // 1. Try local HMAC token first
   const localUser = verifyLocalToken(token);
-  if (localUser) return localUser;
+  // When Supabase is configured, accept only a verified Supabase Auth JWT.
+  // Local preview tokens remain available only for standalone/local deployments.
+  if (localUser && !isSupabaseServerConfigured()) return localUser;
 
   // 2. Try Supabase JWT verification + public.admin_users table check when configured
   const supabase = getSupabaseAdmin();
