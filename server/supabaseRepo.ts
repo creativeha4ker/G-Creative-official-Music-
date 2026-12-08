@@ -6,12 +6,13 @@ interface SupabaseSongRow {
   id: string;
   title: string;
   artist: string;
-  producer: string;
-  studio?: string | null;
   genre: string;
-  description: string | null;
-  release_date: string;
-  duration_seconds: number;
+  published: boolean;
+  description?: string | null;
+  producer?: string | null;
+  studio?: string | null;
+  release_date?: string | null;
+  duration_seconds?: number | null;
   bpm?: number | null;
   musical_key?: string | null;
   audio_url?: string | null;
@@ -21,23 +22,18 @@ interface SupabaseSongRow {
   cover_path?: string | null;
   is_free?: boolean | null;
   price_ngn?: number | null;
-  published: boolean;
   play_count?: number | null;
   download_count?: number | null;
   owner_email?: string | null;
-  producer?: string | null;
-  studio?: string | null;
-  release_date?: string | null;
-  duration_seconds?: number | null;
   created_at?: string | null;
 }
 
 function legacyStorageUrl(value: string | null | undefined, bucket: string): string {
   if (!value) return '';
-  if (/^https?:\\/\\//i.test(value) || value.startsWith('local-audio:') || value.startsWith('storage://')) {
+  if (/^https?:\/\//i.test(value) || value.startsWith('local-audio:') || value.startsWith('storage://')) {
     return value;
   }
-  return `storage://${bucket}/${value.replace(/^\\/+/, '')}`;
+  return \`storage://\${bucket}/\${value.replace(/^\/+/, '')}\`;
 }
 
 function mapSupabaseRowToSong(row: SupabaseSongRow): Song {
@@ -46,9 +42,10 @@ function mapSupabaseRowToSong(row: SupabaseSongRow): Song {
   const audioUrl = row.audio_url || legacyStorageUrl(row.audio_path, 'music');
   const artworkValue = row.artwork_url || row.cover_path || '';
   const artworkUrl =
-    artworkValue && !/^https?:\\/\\//i.test(artworkValue) && !artworkValue.startsWith('/')
+    artworkValue && !/^https?:\/\//i.test(artworkValue) && !artworkValue.startsWith('/')
       ? getSupabaseAdmin()?.storage.from('music').getPublicUrl(artworkValue).data.publicUrl || artworkValue
       : artworkValue;
+
   return {
     id: row.id,
     title: row.title,
@@ -64,7 +61,7 @@ function mapSupabaseRowToSong(row: SupabaseSongRow): Song {
     audioUrl,
     audioFormat,
     artworkUrl,
-    isFree: Boolean(row.is_free),
+    isFree: row.is_free ?? true,
     priceNgn: Number(row.price_ngn) || 0,
     published: Boolean(row.published),
     playCount: Number(row.play_count) || 0,
@@ -74,10 +71,6 @@ function mapSupabaseRowToSong(row: SupabaseSongRow): Song {
   };
 }
 
-/**
- * Checks public.admin_users in Supabase to verify whether the authenticated user
- * is an active owner (strictly restricted to geecreative246@gmail.com).
- */
 export async function checkAdminUserInSupabase(email: string): Promise<{
   authorized: boolean;
   checkedTable: 'public.admin_users';
@@ -88,15 +81,16 @@ export async function checkAdminUserInSupabase(email: string): Promise<{
     return {
       authorized: false,
       checkedTable: 'public.admin_users',
-      reason: `Only ${AUTHORIZED_OWNER_EMAIL} is permitted as owner.`,
+      reason: \`Only \${AUTHORIZED_OWNER_EMAIL} is permitted as owner.\`,
     };
   }
 
   const supabase = getSupabaseAdmin();
   if (!supabase) {
     return {
-      authorized: true,
+      authorized: false,
       checkedTable: 'public.admin_users',
+      reason: 'Supabase server credentials are not configured.',
     };
   }
 
@@ -110,7 +104,7 @@ export async function checkAdminUserInSupabase(email: string): Promise<{
     return {
       authorized: false,
       checkedTable: 'public.admin_users',
-      reason: `Unable to verify public.admin_users (${error.message}). Ensure schema.sql has been applied.`,
+      reason: \`Unable to verify public.admin_users (\${error.message}). Apply the Supabase alignment migration.\`,
     };
   }
 
@@ -122,24 +116,15 @@ export async function checkAdminUserInSupabase(email: string): Promise<{
     };
   }
 
-  return {
-    authorized: true,
-    checkedTable: 'public.admin_users',
-  };
+  return { authorized: true, checkedTable: 'public.admin_users' };
 }
 
 export async function fetchSongsFromSupabase(includeUnpublished: boolean): Promise<Song[] | null> {
   const supabase = getSupabaseAdmin();
   if (!supabase) return null;
 
-  let query = supabase
-    .from('songs')
-    .select('*')
-    .order('created_at', { ascending: false });
-
-  if (!includeUnpublished) {
-    query = query.eq('published', true);
-  }
+  let query = supabase.from('songs').select('*').order('created_at', { ascending: false });
+  if (!includeUnpublished) query = query.eq('published', true);
 
   const { data, error } = await query;
   if (error || !Array.isArray(data)) return null;
@@ -150,12 +135,7 @@ export async function fetchSongByIdFromSupabase(id: string): Promise<Song | null
   const supabase = getSupabaseAdmin();
   if (!supabase) return null;
 
-  const { data, error } = await supabase
-    .from('songs')
-    .select('*')
-    .eq('id', id)
-    .maybeSingle();
-
+  const { data, error } = await supabase.from('songs').select('*').eq('id', id).maybeSingle();
   if (error || !data) return null;
   return mapSupabaseRowToSong(data as SupabaseSongRow);
 }
@@ -195,7 +175,6 @@ export async function insertSongIntoSupabase(song: Omit<Song, 'id' | 'createdAt'
   if (error || !data) {
     throw new Error(error?.message || 'Failed to insert song into Supabase public.songs table.');
   }
-
   return mapSupabaseRowToSong(data as SupabaseSongRow);
 }
 
@@ -240,10 +219,7 @@ export async function updateSongInSupabase(
     .select('*')
     .single();
 
-  if (error || !data) {
-    throw new Error(error?.message || 'Failed to update song in Supabase public.songs.');
-  }
-
+  if (error || !data) throw new Error(error?.message || 'Failed to update song in Supabase public.songs.');
   return mapSupabaseRowToSong(data as SupabaseSongRow);
 }
 
@@ -252,8 +228,6 @@ export async function deleteSongFromSupabase(id: string): Promise<boolean> {
   if (!supabase) return false;
 
   const { error } = await supabase.from('songs').delete().eq('id', id);
-  if (error) {
-    throw new Error(error.message);
-  }
+  if (error) throw new Error(error.message);
   return true;
 }
