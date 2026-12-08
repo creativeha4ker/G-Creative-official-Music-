@@ -1,4 +1,4 @@
-import type { AudioFormat, Genre, Song } from '../src/types/music.ts';
+import type { AudioFormat, Genre, Playlist, PurchaseRecord, Song } from '../src/types/music.ts';
 import { AUTHORIZED_OWNER_EMAIL, isAuthorizedOwnerEmail, isValidGenre } from './store.ts';
 import { getSupabaseAdmin } from './supabaseAdmin.ts';
 
@@ -230,4 +230,211 @@ export async function deleteSongFromSupabase(id: string): Promise<boolean> {
   const { error } = await supabase.from('songs').delete().eq('id', id);
   if (error) throw new Error(error.message);
   return true;
+}
+
+
+interface SupabasePlaylistRow {
+  id: string;
+  name: string;
+  description: string | null;
+  owner_email: string | null;
+  is_public: boolean;
+  created_at: string;
+  playlist_songs?: Array<{ song_id: string; position: number }>;
+}
+
+function mapPlaylistRow(row: SupabasePlaylistRow): Playlist {
+  return {
+    id: row.id,
+    name: row.name,
+    description: row.description || '',
+    songIds: (row.playlist_songs || [])
+      .sort((a, b) => a.position - b.position)
+      .map((item) => item.song_id),
+    createdAt: row.created_at,
+    ownerEmail: row.owner_email || '',
+  };
+}
+
+export async function fetchPlaylistsFromSupabase(email?: string): Promise<Playlist[] | null> {
+  const supabase = getSupabaseAdmin();
+  if (!supabase) return null;
+  let query = supabase
+    .from('playlists')
+    .select('id,name,description,owner_email,is_public,created_at,playlist_songs(song_id,position)')
+    .order('created_at', { ascending: false });
+  if (email) {
+    query = query.or(`is_public.eq.true,owner_email.eq.${email.toLowerCase()}`);
+  } else {
+    query = query.eq('is_public', true);
+  }
+  const { data, error } = await query;
+  if (error || !Array.isArray(data)) throw new Error(error?.message || 'Unable to load playlists.');
+  return (data as SupabasePlaylistRow[]).map(mapPlaylistRow);
+}
+
+export async function createPlaylistInSupabase(input: {
+  name: string;
+  description: string;
+  songIds: string[];
+  ownerEmail: string;
+  isPublic: boolean;
+}): Promise<Playlist> {
+  const supabase = getSupabaseAdmin();
+  if (!supabase) throw new Error('Supabase is not configured.');
+  const { data, error } = await supabase
+    .from('playlists')
+    .insert({
+      name: input.name,
+      description: input.description,
+      owner_email: input.ownerEmail.toLowerCase(),
+      is_public: input.isPublic,
+      user_id: null,
+    })
+    .select('id,name,description,owner_email,is_public,created_at')
+    .single();
+  if (error || !data) throw new Error(error?.message || 'Unable to create playlist.');
+  if (input.songIds.length) {
+    const { error: songsError } = await supabase.from('playlist_songs').insert(
+      input.songIds.map((songId, position) => ({ playlist_id: data.id, song_id: songId, position }))
+    );
+    if (songsError) {
+      await supabase.from('playlists').delete().eq('id', data.id);
+      throw new Error(songsError.message);
+    }
+  }
+  return {
+    id: data.id,
+    name: data.name,
+    description: data.description || '',
+    songIds: input.songIds,
+    createdAt: data.created_at,
+    ownerEmail: data.owner_email || '',
+  };
+}
+
+export async function updatePlaylistInSupabase(
+  id: string,
+  ownerEmail: string,
+  updates: { name?: string; addSongId?: string; removeSongId?: string }
+): Promise<Playlist | null> {
+  const supabase = getSupabaseAdmin();
+  if (!supabase) throw new Error('Supabase is not configured.');
+  const { data: existing, error: fetchError } = await supabase
+    .from('playlists')
+    .select('id,name,description,owner_email,is_public,created_at,playlist_songs(song_id,position)')
+    .eq('id', id)
+    .maybeSingle();
+  if (fetchError) throw new Error(fetchError.message);
+  if (!existing || (!existing.is_public && existing.owner_email?.toLowerCase() !== ownerEmail.toLowerCase())) {
+    return null;
+  }
+  if (existing.is_public) throw new Error('Public curated playlists are read-only.');
+  if (updates.name !== undefined) {
+    const { error } = await supabase.from('playlists').update({ name: updates.name }).eq('id', id);
+    if (error) throw new Error(error.message);
+  }
+  if (updates.removeSongId) {
+    const { error } = await supabase.from('playlist_songs').delete()
+      .eq('playlist_id', id).eq('song_id', updates.removeSongId);
+    if (error) throw new Error(error.message);
+  }
+  if (updates.addSongId) {
+    const { data: maxRows } = await supabase.from('playlist_songs')
+      .select('position').eq('playlist_id', id).order('position', { ascending: false }).limit(1);
+    const position = (maxRows?.[0]?.position ?? -1) + 1;
+    const { error } = await supabase.from('playlist_songs')
+      .upsert({ playlist_id: id, song_id: updates.addSongId, position }, { onConflict: 'playlist_id,song_id' });
+    if (error) throw new Error(error.message);
+  }
+  const { data, error } = await supabase
+    .from('playlists')
+    .select('id,name,description,owner_email,is_public,created_at,playlist_songs(song_id,position)')
+    .eq('id', id)
+    .single();
+  if (error || !data) throw new Error(error?.message || 'Unable to reload playlist.');
+  return mapPlaylistRow(data as SupabasePlaylistRow);
+}
+
+interface SupabasePurchaseRow {
+  id: string;
+  song_id: string;
+  song_title: string;
+  buyer_email: string;
+  paystack_reference: string;
+  amount_ngn: number;
+  currency: 'NGN';
+  status: 'pending' | 'verified' | 'failed';
+  created_at: string;
+  verified_at: string | null;
+}
+
+function mapPurchaseRow(row: SupabasePurchaseRow): PurchaseRecord {
+  return {
+    id: row.id,
+    songId: row.song_id,
+    songTitle: row.song_title || '',
+    buyerEmail: row.buyer_email,
+    reference: row.paystack_reference,
+    amountNgn: Number(row.amount_ngn),
+    currency: 'NGN',
+    status: row.status,
+    createdAt: row.created_at,
+    ...(row.verified_at ? { verifiedAt: row.verified_at } : {}),
+  };
+}
+
+export async function upsertPurchaseInSupabase(purchase: PurchaseRecord): Promise<PurchaseRecord> {
+  const supabase = getSupabaseAdmin();
+  if (!supabase) throw new Error('Supabase is not configured.');
+  const { data, error } = await supabase.from('purchases').upsert({
+    song_id: purchase.songId,
+    song_title: purchase.songTitle,
+    buyer_email: purchase.buyerEmail.toLowerCase(),
+    paystack_reference: purchase.reference,
+    amount_ngn: purchase.amountNgn,
+    currency: 'NGN',
+    status: purchase.status,
+    verified_at: purchase.verifiedAt || null,
+  }, { onConflict: 'paystack_reference' })
+    .select('id,song_id,song_title,buyer_email,paystack_reference,amount_ngn,currency,status,created_at,verified_at')
+    .single();
+  if (error || !data) throw new Error(error?.message || 'Unable to save purchase.');
+  return mapPurchaseRow(data as SupabasePurchaseRow);
+}
+
+export async function fetchPurchaseByReferenceFromSupabase(reference: string): Promise<PurchaseRecord | null> {
+  const supabase = getSupabaseAdmin();
+  if (!supabase) throw new Error('Supabase is not configured.');
+  const { data, error } = await supabase.from('purchases')
+    .select('id,song_id,song_title,buyer_email,paystack_reference,amount_ngn,currency,status,created_at,verified_at')
+    .eq('paystack_reference', reference).maybeSingle();
+  if (error) throw new Error(error.message);
+  return data ? mapPurchaseRow(data as SupabasePurchaseRow) : null;
+}
+
+export async function fetchPurchasesFromSupabase(limit = 20): Promise<PurchaseRecord[]> {
+  const supabase = getSupabaseAdmin();
+  if (!supabase) throw new Error('Supabase is not configured.');
+  const { data, error } = await supabase.from('purchases')
+    .select('id,song_id,song_title,buyer_email,paystack_reference,amount_ngn,currency,status,created_at,verified_at')
+    .order('created_at', { ascending: false }).limit(limit);
+  if (error) throw new Error(error.message);
+  return (data || []).map((row) => mapPurchaseRow(row as SupabasePurchaseRow));
+}
+
+export async function hasVerifiedPurchaseInSupabase(
+  songId: string,
+  buyerEmail?: string,
+  reference?: string
+): Promise<boolean> {
+  const supabase = getSupabaseAdmin();
+  if (!supabase) throw new Error('Supabase is not configured.');
+  let query = supabase.from('purchases').select('id').eq('song_id', songId).eq('status', 'verified');
+  if (reference) query = query.eq('paystack_reference', reference);
+  else if (buyerEmail) query = query.ilike('buyer_email', buyerEmail);
+  else return false;
+  const { data, error } = await query.limit(1);
+  if (error) throw new Error(error.message);
+  return Boolean(data?.length);
 }
