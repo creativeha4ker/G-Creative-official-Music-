@@ -71,7 +71,7 @@ function mapSupabaseRowToSong(row: SupabaseSongRow): Song {
   };
 }
 
-export async function checkAdminUserInSupabase(email: string): Promise<{
+export async function checkAdminUserInSupabase(email: string, userId?: string): Promise<{
   authorized: boolean;
   checkedTable: 'public.admin_users';
   reason?: string;
@@ -96,7 +96,7 @@ export async function checkAdminUserInSupabase(email: string): Promise<{
 
   const { data, error } = await supabase
     .from('admin_users')
-    .select('email, role, is_active')
+    .select('email, role, is_active, user_id')
     .ilike('email', normalized)
     .maybeSingle();
 
@@ -108,7 +108,7 @@ export async function checkAdminUserInSupabase(email: string): Promise<{
     };
   }
 
-  if (!data || data.role !== 'owner' || data.is_active !== true) {
+  if (!data || data.role !== 'owner' || data.is_active !== true || (userId && data.user_id !== userId)) {
     return {
       authorized: false,
       checkedTable: 'public.admin_users',
