@@ -510,6 +510,38 @@ async function startServer() {
       return;
     }
 
+    if (song.audioUrl.startsWith('storage://')) {
+      const storageTarget = /^storage:\\/\\/([^/]+)\\/(.+)$/.exec(song.audioUrl);
+      const supabase = getSupabaseAdmin();
+      if (!storageTarget || !supabase) {
+        res.status(502).json({ error: 'Supabase audio storage is unavailable.' });
+        return;
+      }
+      const { data, error } = await supabase.storage.from(storageTarget[1]).createSignedUrl(storageTarget[2], 60 * 60);
+      if (error || !data?.signedUrl) {
+        res.status(502).json({ error: error?.message || 'Unable to create an audio download link.' });
+        return;
+      }
+      res.redirect(data.signedUrl);
+      return;
+    }
+
+    if (song.audioUrl.startsWith('storage://')) {
+      const storageTarget = /^storage:\\/\\/([^/]+)\\/(.+)$/.exec(song.audioUrl);
+      const supabase = getSupabaseAdmin();
+      if (!storageTarget || !supabase) {
+        res.status(502).json({ error: 'Supabase audio storage is unavailable.' });
+        return;
+      }
+      const { data, error } = await supabase.storage.from(storageTarget[1]).createSignedUrl(storageTarget[2], 60 * 60);
+      if (error || !data?.signedUrl) {
+        res.status(502).json({ error: error?.message || 'Unable to create an audio stream link.' });
+        return;
+      }
+      res.redirect(data.signedUrl);
+      return;
+    }
+
     if (song.audioUrl.startsWith('https://')) {
       res.redirect(song.audioUrl);
       return;
@@ -756,12 +788,8 @@ async function startServer() {
           res.status(502).json({ error: `Supabase audio upload failed: ${audioErr.message}` });
           return;
         }
-        const { data: signed } = await supabase.storage
-          .from('music-audio')
-          .createSignedUrl(audioStoredName, 60 * 60 * 24 * 365);
-        if (signed?.signedUrl) {
-          audioUrl = signed.signedUrl;
-        }
+        // Store a stable object reference; the stream/download routes mint short-lived signed URLs.
+        audioUrl = `storage://music-audio/${audioStoredName}`;
 
         if (artworkFile && artworkStoredName) {
           const { error: artErr } = await supabase.storage
