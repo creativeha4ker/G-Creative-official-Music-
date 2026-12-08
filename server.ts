@@ -39,6 +39,10 @@ import type { AudioFormat, AuthUser, PurchaseRecord, Song } from './src/types/mu
 const PORT = Number(process.env.PORT || 3000);
 const SESSION_SECRET = process.env.SESSION_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
 
+function isHostedProduction(): boolean {
+  return process.env.NODE_ENV === 'production' || Boolean(process.env.K_SERVICE);
+}
+
 interface AuthenticatedRequest extends Request {
   authUser?: AuthUser;
 }
@@ -142,6 +146,15 @@ async function requireAuth(req: AuthenticatedRequest, res: Response, next: NextF
 }
 
 async function requireAuthorizedOwner(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  // Cloud Run must never silently use the ephemeral local JSON/filesystem store for owner operations.
+  if (isHostedProduction() && !isSupabaseServerConfigured()) {
+    res.status(503).json({
+      error: 'Supabase server persistence is not configured for this deployment. Add SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY to Google AI Studio / Cloud Run secrets, then republish.',
+      code: 'SUPABASE_SERVER_NOT_CONFIGURED',
+    });
+    return;
+  }
+
   const user = await resolveAuthUser(req);
   if (!user) {
     res.status(401).json({ error: 'Owner authentication required.' });
@@ -236,10 +249,22 @@ async function startServer() {
     const paystackPublic = process.env.VITE_PAYSTACK_PUBLIC_KEY?.trim() || null;
     const ownerEnvOverride = Boolean(process.env.OWNER_ADMIN_PASSWORD?.trim());
 
+    const supabaseServerConfigured = isSupabaseServerConfigured();
+    const supabaseClientConfigured = Boolean(
+      process.env.VITE_SUPABASE_URL?.trim() && process.env.VITE_SUPABASE_ANON_KEY?.trim()
+    );
+    const missingSupabaseVariables = [
+      ...(!process.env.SUPABASE_URL?.trim() ? ['SUPABASE_URL'] : []),
+      ...(!process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() ? ['SUPABASE_SERVICE_ROLE_KEY'] : []),
+      ...(!process.env.VITE_SUPABASE_URL?.trim() ? ['VITE_SUPABASE_URL'] : []),
+      ...(!process.env.VITE_SUPABASE_ANON_KEY?.trim() ? ['VITE_SUPABASE_ANON_KEY'] : []),
+    ];
+
     res.json({
-      supabaseConfigured:
-        isSupabaseServerConfigured() &&
-        Boolean(process.env.VITE_SUPABASE_URL?.trim() && process.env.VITE_SUPABASE_ANON_KEY?.trim()),
+      supabaseConfigured: supabaseServerConfigured && supabaseClientConfigured,
+      supabaseServerConfigured,
+      supabaseClientConfigured,
+      missingSupabaseVariables,
       paystackConfigured: Boolean(paystackSecret && paystackPublic),
       paystackPublicKey: paystackPublic,
       authorizedOwnerEmail: AUTHORIZED_OWNER_EMAIL,
@@ -811,11 +836,14 @@ async function startServer() {
               contentType: artworkFile.mimetype,
               upsert: true,
             });
-          if (!artErr) {
-            const { data: pub } = supabase.storage.from('album-art').getPublicUrl(artworkStoredName);
-            if (pub?.publicUrl) {
-              artworkUrl = pub.publicUrl;
-            }
+          if (artErr) {
+            await supabase.storage.from('music-audio').remove([audioStoredName]);
+            res.status(502).json({ error: `Supabase artwork upload failed: ${artErr.message}` });
+            return;
+          }
+          const { data: pub } = supabase.storage.from('album-art').getPublicUrl(artworkStoredName);
+          if (pub?.publicUrl) {
+            artworkUrl = pub.publicUrl;
           }
         }
       } else {
@@ -865,13 +893,17 @@ async function startServer() {
       if (isSupabaseServerConfigured()) {
         try {
           const inserted = await insertSongIntoSupabase(baseSongFields);
-          if (inserted) {
-            res.status(201).json({ song: inserted });
-            return;
-          }
+          if (!inserted) throw new Error('Supabase did not return the saved song record.');
+          res.status(201).json({ song: inserted });
+          return;
         } catch (err) {
+          await supabase.storage.from('music-audio').remove([audioStoredName]).catch(() => undefined);
+          if (artworkStoredName) {
+            await supabase.storage.from('album-art').remove([artworkStoredName]).catch(() => undefined);
+          }
           res.status(502).json({
             error: err instanceof Error ? err.message : 'Failed to save song to Supabase public.songs.',
+            code: 'SUPABASE_SONG_INSERT_FAILED',
           });
           return;
         }
