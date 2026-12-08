@@ -81,7 +81,7 @@ create table if not exists public.purchases (
   id uuid primary key default gen_random_uuid(),
   user_id uuid references auth.users(id) on delete set null,
   buyer_email text not null,
-  song_id uuid not null references public.songs(id) on delete cascade,
+  song_id uuid not null references public.songs(id) on delete restrict,
   paystack_reference text not null unique,
   amount_ngn integer not null check (amount_ngn > 0),
   currency text not null default 'NGN',
@@ -118,7 +118,8 @@ as $$
   select exists (
     select 1
     from public.admin_users au
-    where lower(au.email) = 'geecreative246@gmail.com'
+    where au.user_id = auth.uid()
+      and lower(au.email) = 'geecreative246@gmail.com'
       and lower(au.email) = lower(coalesce(auth.jwt() ->> 'email', ''))
       and au.role = 'owner'
       and au.is_active = true
