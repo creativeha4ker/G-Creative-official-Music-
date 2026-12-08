@@ -15,10 +15,13 @@ create table if not exists public.admin_users (
 );
 
 -- Seed the sole authorized owner
-insert into public.admin_users (email, role, is_active)
-values ('geecreative246@gmail.com', 'owner', true)
+insert into public.admin_users (user_id, email, role, is_active)
+select u.id, lower(u.email), 'owner', true
+from auth.users u
+where lower(u.email) = 'geecreative246@gmail.com'
 on conflict (email) do update
-  set role = 'owner',
+  set user_id = excluded.user_id,
+      role = 'owner',
       is_active = true;
 
 -- 1. Songs Catalog
@@ -35,8 +38,10 @@ create table if not exists public.songs (
   bpm integer not null default 108 check (bpm >= 40 and bpm <= 240),
   musical_key text not null default 'G Major',
   audio_url text not null,
+  audio_path text,
   audio_format text not null check (audio_format in ('mp3', 'wav')),
   artwork_url text not null,
+  cover_path text,
   is_free boolean not null default true,
   price_ngn integer not null default 0 check (price_ngn >= 0),
   published boolean not null default false,
@@ -51,6 +56,8 @@ create table if not exists public.songs (
 alter table public.songs add column if not exists studio text not null default 'G-Best Sound';
 alter table public.songs add column if not exists bpm integer not null default 108;
 alter table public.songs add column if not exists musical_key text not null default 'G Major';
+alter table public.songs add column if not exists audio_path text;
+alter table public.songs add column if not exists cover_path text;
 
 -- 2. User Playlists
 create table if not exists public.playlists (
@@ -105,8 +112,8 @@ create or replace function public.is_authorized_owner()
 returns boolean
 language sql
 stable
-security definer
-set search_path = public
+security invoker
+set search_path = public, auth
 as $$
   select exists (
     select 1
