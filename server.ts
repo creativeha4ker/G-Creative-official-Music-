@@ -890,7 +890,7 @@ async function startServer() {
         ownerEmail: AUTHORIZED_OWNER_EMAIL,
       };
 
-      if (isSupabaseServerConfigured()) {
+      if (supabase) {
         try {
           const inserted = await insertSongIntoSupabase(baseSongFields);
           if (!inserted) throw new Error('Supabase did not return the saved song record.');
