@@ -33,7 +33,7 @@ function legacyStorageUrl(value: string | null | undefined, bucket: string): str
   if (/^https?:\/\//i.test(value) || value.startsWith('local-audio:') || value.startsWith('storage://')) {
     return value;
   }
-  return \`storage://\${bucket}/\${value.replace(/^\/+/, '')}\`;
+  return `storage://${bucket}/${value.replace(/^\/+/, '')}`;
 }
 
 function mapSupabaseRowToSong(row: SupabaseSongRow): Song {
@@ -81,7 +81,7 @@ export async function checkAdminUserInSupabase(email: string): Promise<{
     return {
       authorized: false,
       checkedTable: 'public.admin_users',
-      reason: \`Only \${AUTHORIZED_OWNER_EMAIL} is permitted as owner.\`,
+      reason: `Only ${AUTHORIZED_OWNER_EMAIL} is permitted as owner.`,
     };
   }
 
@@ -104,7 +104,7 @@ export async function checkAdminUserInSupabase(email: string): Promise<{
     return {
       authorized: false,
       checkedTable: 'public.admin_users',
-      reason: \`Unable to verify public.admin_users (\${error.message}). Apply the Supabase alignment migration.\`,
+      reason: `Unable to verify public.admin_users (${error.message}). Apply the Supabase alignment migration.`,
     };
   }
 
